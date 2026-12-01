@@ -299,13 +299,65 @@ function EmailChips({
 
 // ─── Attachment uploader ──────────────────────────────────────────
 
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve((reader.result as string).split(',')[1] || '');
-    reader.onerror = () => reject(new Error('Could not read file'));
-    reader.readAsDataURL(file);
+const MAX_ATTACHMENT_MB = 50;
+
+/** Read a JSON reply, falling back to a friendly message for non-JSON errors. */
+type UploadReply = {
+  error?: string;
+  uploadUrl?: string;
+  chunkSize?: number;
+  done?: boolean;
+  attachment?: TaskAttachment;
+};
+
+async function readUploadReply(res: Response): Promise<UploadReply> {
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    if (res.status === 413) return { error: `File too large (max ${MAX_ATTACHMENT_MB} MB).` };
+    return { error: `Upload failed (${res.status}). Please try again.` };
+  }
+}
+
+/**
+ * Upload one file in small chunks so no request goes over the hosting
+ * body-size limit (~4.5 MB), then return the stored attachment.
+ */
+async function uploadAttachment(file: File): Promise<TaskAttachment> {
+  if (file.size > MAX_ATTACHMENT_MB * 1024 * 1024) {
+    throw new Error(`"${file.name}" is too large (max ${MAX_ATTACHMENT_MB} MB).`);
+  }
+  if (file.size === 0) throw new Error(`"${file.name}" is empty.`);
+  const mimeType = file.type || 'application/octet-stream';
+
+  const startRes = await fetch('/api/tasks/upload/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fileName: file.name, mimeType, size: file.size }),
   });
+  const started = await readUploadReply(startRes);
+  if (!startRes.ok) throw new Error(started.error || 'Upload failed');
+  const uploadUrl = started.uploadUrl as string;
+  const chunkSize = started.chunkSize as number;
+
+  for (let offset = 0; offset < file.size; offset += chunkSize) {
+    const res = await fetch('/api/tasks/upload/chunk', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'x-upload-url': uploadUrl,
+        'x-chunk-start': String(offset),
+        'x-total-size': String(file.size),
+        'x-mime-type': mimeType,
+      },
+      body: file.slice(offset, offset + chunkSize),
+    });
+    const data = await readUploadReply(res);
+    if (!res.ok) throw new Error(data.error || 'Upload failed');
+    if (data.done && data.attachment) return data.attachment;
+  }
+  throw new Error('Upload did not finish. Please try again.');
 }
 
 function AttachmentEditor({
@@ -328,18 +380,16 @@ function AttachmentEditor({
     setErr(null);
     try {
       const added: TaskAttachment[] = [];
+      const failed: string[] = [];
       for (const file of Array.from(files)) {
-        const fileData = await fileToBase64(file);
-        const res = await fetch('/api/tasks/upload', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fileName: file.name, mimeType: file.type, fileData }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Upload failed');
-        added.push(data.attachment);
+        try {
+          added.push(await uploadAttachment(file));
+        } catch (e) {
+          failed.push((e as Error).message);
+        }
       }
-      onChange?.([...value, ...added]);
+      if (added.length) onChange?.([...value, ...added]);
+      if (failed.length) setErr(failed.join(' '));
     } catch (e) {
       setErr((e as Error).message);
     } finally {
