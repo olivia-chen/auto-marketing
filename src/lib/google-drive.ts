@@ -340,3 +340,96 @@ export async function uploadFileToDrive(
     thumbnailUrl: res.data.thumbnailLink || null,
   };
 }
+
+// ─── Resumable (chunked) uploads ─────────────────────────────────────
+//
+// Vercel rejects any request body over ~4.5 MB with a plain-text
+// "Request Entity Too Large" before our route runs. To accept bigger
+// files, the browser sends them in small chunks and we relay each chunk
+// to a Drive resumable-upload session.
+
+const DRIVE_UPLOAD_PREFIX = 'https://www.googleapis.com/upload/drive/v3/files?';
+
+async function getDriveAccessToken(): Promise<string> {
+  const auth = getDriveAuth();
+  if (!auth) throw new Error('Google Drive not configured');
+  const token = await auth.getAccessToken();
+  if (!token) throw new Error('Could not get a Google Drive access token');
+  return token;
+}
+
+/** True if the URL is a Drive resumable-upload session URL. */
+export function isDriveUploadSessionUrl(url: string): boolean {
+  return url.startsWith(DRIVE_UPLOAD_PREFIX) && url.includes('upload_id=');
+}
+
+/**
+ * Start a resumable upload into a Drive folder. Returns the session URL
+ * that chunks are sent to.
+ */
+export async function startResumableUpload(
+  folderId: string,
+  fileName: string,
+  mimeType: string,
+  size: number
+): Promise<string> {
+  const token = await getDriveAccessToken();
+  const res = await fetch(
+    `${DRIVE_UPLOAD_PREFIX}uploadType=resumable&supportsAllDrives=true&fields=id,name,webViewLink,thumbnailLink`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': mimeType,
+        'X-Upload-Content-Length': String(size),
+      },
+      body: JSON.stringify({ name: fileName, parents: [folderId] }),
+    }
+  );
+  const location = res.headers.get('location');
+  if (!res.ok || !location) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`Drive did not start the upload (${res.status}) ${text.slice(0, 200)}`);
+  }
+  return location;
+}
+
+/**
+ * Send one chunk of a resumable upload. `start` is the byte offset of the
+ * chunk; `total` the full file size. Returns the file once the last chunk
+ * is accepted, or null while more chunks are expected.
+ */
+export async function uploadResumableChunk(
+  sessionUrl: string,
+  chunk: Buffer,
+  start: number,
+  total: number
+): Promise<{ id: string; name: string; viewUrl: string | null; thumbnailUrl: string | null } | null> {
+  if (!isDriveUploadSessionUrl(sessionUrl)) throw new Error('Invalid upload session');
+  const end = start + chunk.length - 1;
+  const res = await fetch(sessionUrl, {
+    method: 'PUT',
+    headers: {
+      'Content-Range': `bytes ${start}-${end}/${total}`,
+    },
+    body: new Uint8Array(chunk),
+  });
+  if (res.status === 308) return null; // more chunks expected
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`Drive rejected the upload (${res.status}) ${text.slice(0, 200)}`);
+  }
+  const data = (await res.json()) as {
+    id: string;
+    name?: string;
+    webViewLink?: string;
+    thumbnailLink?: string;
+  };
+  return {
+    id: data.id,
+    name: data.name || 'file',
+    viewUrl: data.webViewLink || `https://drive.google.com/file/d/${data.id}/view`,
+    thumbnailUrl: data.thumbnailLink || null,
+  };
+}
