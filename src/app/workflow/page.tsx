@@ -1467,12 +1467,18 @@ function TaskDetailDialog({
               <Textarea
                 value={comment}
                 onChange={(e) => setComment(e.target.value)}
-                placeholder="Add a comment…  (Enter to send, Shift+Enter for a new line)"
+                placeholder="Add a comment…  (Enter for a new line, Ctrl/⌘+Enter or the send button to post)"
                 rows={3}
                 className="min-h-[72px] max-h-48 text-sm leading-relaxed resize-y"
                 onKeyDown={(e) => {
-                  // Enter sends; Shift+Enter inserts a newline.
-                  if (e.key === 'Enter' && !e.shiftKey) {
+                  // Enter adds a new line so people can format their reply.
+                  // Ctrl/⌘+Enter (or the send button) posts it. Ignore Enter
+                  // while an IME (e.g. Chinese input) is still composing.
+                  if (
+                    e.key === 'Enter' &&
+                    (e.metaKey || e.ctrlKey) &&
+                    !e.nativeEvent.isComposing
+                  ) {
                     e.preventDefault();
                     if (comment.trim() && !busy) {
                       patch({ addComment: comment }, true);
